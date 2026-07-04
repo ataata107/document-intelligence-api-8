@@ -112,3 +112,42 @@ class SearchResponse(BaseModel):
     query: str
     total: int
     results: list[SearchResult]
+
+
+class GraphNeighbour(BaseModel):
+    entity: str
+    type: str
+    weight: int
+    shared_doc_ids: list[str]
+
+
+class GraphEntityResponse(BaseModel):
+    entity: str
+    type: str
+    document_count: int
+    doc_ids: list[str]
+    related_entities: list[GraphNeighbour]
+
+
+class GraphRelatedResponse(BaseModel):
+    entity: str
+    related: list[GraphNeighbour]
+
+
+class GraphSharedResponse(BaseModel):
+    entity_a: str
+    entity_b: str
+    shared_doc_ids: list[str]
+
+
+class GraphEntitySummary(BaseModel):
+    entity: str
+    type: str
+    document_count: int
+
+
+class GraphStatsResponse(BaseModel):
+    entity_count: int
+    edge_count: int
+    document_count: int
+    top_entities: list[GraphEntitySummary]

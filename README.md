@@ -1,6 +1,8 @@
 # Document Intelligence API
 
-A production-grade, multi-agent pipeline that transforms unstructured documents into structured intelligence: extracted entities, risk flags, action items, and a validation report — all delivered through a single REST API call. A built-in TF-IDF retrieval layer lets you build up a corpus of analyzed documents and search across them with natural-language queries.
+A production-grade, multi-agent pipeline that transforms unstructured documents into structured intelligence: extracted entities, risk flags, action items, and a validation report — all delivered through a single REST API call.
+
+Two retrieval layers sit behind the pipeline: a **TF-IDF vector search index** for semantic document retrieval and an **entity knowledge graph** for cross-document relationship discovery. Together they form a hybrid RAG architecture — query the corpus by natural language *or* traverse entity co-occurrence to surface non-obvious connections between documents.
 
 ## What it does
 
@@ -14,11 +16,18 @@ Document text            │  ┌──────────┐  ┌───
                                                                           │   │
                 Structured JSON ◀─────────────────────────────────────────┘   │
                                                                               │
-                         ┌──── Retrieval layer ──────────────────────────────┐│
-                         │                                                   ││
-POST /index ─────────────▶   analysis result + text → TF-IDF index           ││
-GET  /search?q=... ──────▶   cosine similarity rank → top-K results           ││
-                         └───────────────────────────────────────────────────┘│
+         ┌──── Retrieval layer 1: TF-IDF ───────────────────────────────────┐ │
+         │  POST /index ──▶  analyze + store in TF-IDF index               │ │
+         │  GET  /search  ──▶  cosine similarity rank → top-K results       │ │
+         └──────────────────────────────────────────────────────────────────┘ │
+                                                                              │
+         ┌──── Retrieval layer 2: entity knowledge graph ───────────────────┐ │
+         │  POST /index ──▶  extract entities → populate graph nodes+edges  │ │
+         │  GET  /graph/stats          ──▶  node/edge/doc counts + top entities │
+         │  GET  /graph/entity/{name}  ──▶  node metadata + top neighbours  │ │
+         │  GET  /graph/related        ──▶  highest-weight co-entities      │ │
+         │  GET  /graph/shared         ──▶  docs containing two entities    │ │
+         └──────────────────────────────────────────────────────────────────┘ │
 ```
 
 Each agent in the pipeline is independent, stateless between runs, and receives only the shared `PipelineState` object — a design that makes individual agents easy to test, swap, or parallelise.
@@ -29,10 +38,12 @@ Each agent in the pipeline is independent, stateless between runs, and receives 
 |---|---|
 | Reliability | Exponential-backoff retry on LLM calls (configurable `MAX_RETRIES`) |
 | Performance | Content-hash TTL cache; identical requests served from memory |
-| Retrieval | TF-IDF + smoothed IDF cosine similarity; zero external vector-DB dependency |
+| Retrieval (vector) | TF-IDF + smoothed IDF cosine similarity; zero external vector-DB dependency |
+| Retrieval (graph) | Co-occurrence knowledge graph; cross-document entity relationship discovery |
+| Hybrid RAG | Both retrieval modes served by a single `/index` call |
 | Observability | Per-agent duration, success flag, and error list attached to every response |
 | Portability | `MOCK_LLM=true` runs the full pipeline without any API key |
-| Correctness | 32 automated tests covering pipeline logic, caching, store, and API contract |
+| Correctness | 53 automated tests covering pipeline, cache, TF-IDF store, graph, and API contract |
 
 ## Quick start
 
@@ -53,14 +64,20 @@ curl -s -X POST http://localhost:8000/analyze \
   -d '{"text": "Service Agreement between Acme Corp and Globex LLC. Payment $5,000/month within 30 days.", "document_type": "contract"}' \
   | python -m json.tool
 
-# 5. Index documents for retrieval
+# 5. Index documents for retrieval (populates both TF-IDF index AND entity graph)
 curl -s -X POST http://localhost:8000/index \
   -H "Content-Type: application/json" \
-  -d '{"text": "Lease agreement covering monthly rent of $1,200.", "doc_id": "lease-001"}' \
+  -d '{"text": "Lease agreement between Acme Corp and Globex LLC covering monthly rent of $1,200.", "doc_id": "lease-001"}' \
   | python -m json.tool
 
-# 6. Search across the corpus
+# 6. Search across the corpus (TF-IDF vector retrieval)
 curl -s "http://localhost:8000/search?q=monthly+rent+payment&top_k=5" | python -m json.tool
+
+# 7. Explore the entity knowledge graph
+curl -s "http://localhost:8000/graph/stats" | python -m json.tool
+curl -s "http://localhost:8000/graph/entity/Acme%20Corp" | python -m json.tool
+curl -s "http://localhost:8000/graph/related?entity=Acme+Corp&top_k=5" | python -m json.tool
+curl -s "http://localhost:8000/graph/shared?entity_a=Acme+Corp&entity_b=Globex+LLC" | python -m json.tool
 ```
 
 ## Run tests
@@ -124,7 +141,7 @@ Run the full multi-agent pipeline and return a one-shot structured result (not p
 ```
 
 ### `POST /index`
-Analyze a document and add it to the in-memory TF-IDF search index. Supply an optional `doc_id` for stable referencing; re-posting the same `doc_id` replaces the previous entry.
+Analyze a document and add it to **both** the TF-IDF search index and the entity knowledge graph. Supply an optional `doc_id` for stable referencing; re-posting the same `doc_id` replaces the previous entry in both stores.
 
 **Request**
 ```json
@@ -160,6 +177,53 @@ Return the top-K most semantically similar indexed documents for a free-text que
 }
 ```
 
+### `GET /graph/stats`
+High-level statistics for the entity knowledge graph: node count, edge count, document count, and the top-10 most-referenced entities.
+
+**Response**
+```json
+{
+  "entity_count": 47,
+  "edge_count": 183,
+  "document_count": 12,
+  "top_entities": [
+    {"entity": "Acme Corp", "type": "parties", "document_count": 7},
+    {"entity": "Globex LLC", "type": "parties", "document_count": 5}
+  ]
+}
+```
+
+### `GET /graph/entity/{entity_name}`
+Retrieve a single entity node: its canonical form, type, which documents it appears in, and its top-10 highest-weight co-occurring neighbour entities.
+
+**Response**
+```json
+{
+  "entity": "Acme Corp",
+  "type": "parties",
+  "document_count": 3,
+  "doc_ids": ["contract-1", "contract-2", "lease-001"],
+  "related_entities": [
+    {"entity": "Globex LLC", "type": "parties", "weight": 2, "shared_doc_ids": ["contract-1", "contract-2"]}
+  ]
+}
+```
+
+### `GET /graph/related?entity=<name>&top_k=<n>`
+Return the top-K entities most frequently co-occurring with `entity` across all indexed documents, ranked by co-occurrence weight.
+
+### `GET /graph/shared?entity_a=<name>&entity_b=<name>`
+Return the list of document IDs that contain *both* `entity_a` and `entity_b` — enables cross-document relationship discovery between any pair of entities.
+
+**Response**
+```json
+{
+  "entity_a": "Acme Corp",
+  "entity_b": "Globex LLC",
+  "shared_doc_ids": ["contract-1", "contract-2"]
+}
+```
+
 ### `GET /health`
 Returns service status, cache size, indexed document count, and whether the pipeline is in live or mock LLM mode.
 
@@ -187,16 +251,18 @@ src/
 │   ├── analyzer.py    # Risk flags, summary bullets, complexity scoring
 │   └── validator.py   # Consistency check, completeness scoring
 ├── api/
-│   ├── main.py        # FastAPI app: /analyze, /index, /search, /health
+│   ├── main.py        # FastAPI app: /analyze, /index, /search, /graph/*, /health
 │   └── models.py      # Pydantic request / response models
 └── core/
     ├── pipeline.py    # Orchestrates agents; manages cache
     ├── state.py       # PipelineState dataclass shared across agents
     ├── cache.py       # Thread-safe TTL cache
     ├── store.py       # TF-IDF document store with cosine similarity search
+    ├── graph.py       # Entity knowledge graph: co-occurrence nodes + weighted edges
     └── config.py      # Settings from environment variables
 tests/
 ├── test_pipeline.py   # Unit + integration tests for pipeline and cache
 ├── test_api.py        # FastAPI endpoint contract tests
-└── test_search.py     # TF-IDF store unit tests + /index and /search API tests
+├── test_search.py     # TF-IDF store unit tests + /index and /search API tests
+└── test_graph.py      # Entity graph unit tests + /graph/* API tests
 ```

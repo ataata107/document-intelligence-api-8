@@ -15,6 +15,12 @@ from fastapi.responses import JSONResponse
 from src.api.models import (
     AnalyzeRequest,
     AnalyzeResponse,
+    GraphEntityResponse,
+    GraphEntitySummary,
+    GraphNeighbour,
+    GraphRelatedResponse,
+    GraphSharedResponse,
+    GraphStatsResponse,
     HealthResponse,
     IndexRequest,
     IndexResponse,
@@ -22,6 +28,7 @@ from src.api.models import (
     SearchResult,
 )
 from src.core.config import settings
+from src.core.graph import EntityKnowledgeGraph
 from src.core.pipeline import DocumentIntelligencePipeline, _cache
 from src.core.store import TFIDFDocumentStore
 
@@ -33,10 +40,10 @@ app = FastAPI(
     description=(
         "Multi-agent pipeline that extracts entities, surfaces risk flags, "
         "and validates structured insights from unstructured documents. "
-        "Includes a built-in TF-IDF semantic search layer for retrieval-augmented querying "
-        "across your indexed document corpus."
+        "Includes a TF-IDF semantic search layer and an entity knowledge graph "
+        "for hybrid retrieval-augmented querying across your indexed document corpus."
     ),
-    version="2.0.0",
+    version="3.0.0",
 )
 
 app.add_middleware(
@@ -48,13 +55,14 @@ app.add_middleware(
 
 _pipeline = DocumentIntelligencePipeline()
 _store = TFIDFDocumentStore()
+_graph = EntityKnowledgeGraph()
 
 
 @app.get("/health", response_model=HealthResponse, tags=["ops"])
 async def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
-        version="2.0.0",
+        version="3.0.0",
         cache_size=_cache.size(),
         llm_mode="mock" if (settings.mock_llm or not settings.has_api_key) else "live",
         indexed_documents=_store.count,
@@ -105,7 +113,11 @@ async def index_document(request: IndexRequest) -> IndexResponse:
 
     doc_id = request.doc_id or str(uuid.uuid4())[:8]
     _store.add(doc_id, request.text, result)
-    logger.info("Indexed document doc_id=%s (store size=%d)", doc_id, _store.count)
+    entities_added = _graph.add_document(doc_id, result.get("entities", {}))
+    logger.info(
+        "Indexed doc_id=%s (store=%d, graph nodes=%d, entities_added=%d)",
+        doc_id, _store.count, _graph.stats["entity_count"], entities_added,
+    )
 
     return IndexResponse(
         doc_id=doc_id,
@@ -142,6 +154,71 @@ async def search_documents(
         for r in raw
     ]
     return SearchResponse(query=q, total=len(results), results=results)
+
+
+@app.get("/graph/stats", response_model=GraphStatsResponse, tags=["graph"])
+async def graph_stats() -> GraphStatsResponse:
+    """
+    Return high-level statistics for the entity knowledge graph: total nodes,
+    edges, documents, and the top-10 most-referenced entities.
+    """
+    stats = _graph.stats
+    top = _graph.list_entities(limit=10)
+    return GraphStatsResponse(
+        entity_count=stats["entity_count"],
+        edge_count=stats["edge_count"],
+        document_count=stats["document_count"],
+        top_entities=[GraphEntitySummary(**e) for e in top],
+    )
+
+
+@app.get("/graph/entity/{entity_name}", response_model=GraphEntityResponse, tags=["graph"])
+async def get_entity(entity_name: str) -> GraphEntityResponse:
+    """
+    Look up a specific entity node.  Returns the entity's canonical form, type,
+    which documents it appears in, and its top-10 co-occurring neighbour entities.
+    """
+    node = _graph.get_entity(entity_name)
+    if node is None:
+        raise HTTPException(status_code=404, detail=f"Entity '{entity_name}' not found in graph.")
+    return GraphEntityResponse(
+        entity=node["entity"],
+        type=node["type"],
+        document_count=node["document_count"],
+        doc_ids=node["doc_ids"],
+        related_entities=[GraphNeighbour(**n) for n in node["related_entities"]],
+    )
+
+
+@app.get("/graph/related", response_model=GraphRelatedResponse, tags=["graph"])
+async def get_related_entities(
+    entity: str = Query(..., min_length=1, description="Entity name to find neighbours for."),
+    top_k: int = Query(10, ge=1, le=50, description="Number of related entities to return."),
+) -> GraphRelatedResponse:
+    """
+    Return the top-K entities most frequently co-occurring with `entity` across
+    indexed documents, ranked by co-occurrence weight descending.
+    """
+    related = _graph.get_related(entity, top_k=top_k)
+    if not related and _graph.get_entity(entity) is None:
+        raise HTTPException(status_code=404, detail=f"Entity '{entity}' not found in graph.")
+    return GraphRelatedResponse(
+        entity=entity,
+        related=[GraphNeighbour(**n) for n in related],
+    )
+
+
+@app.get("/graph/shared", response_model=GraphSharedResponse, tags=["graph"])
+async def get_shared_documents(
+    entity_a: str = Query(..., min_length=1, description="First entity."),
+    entity_b: str = Query(..., min_length=1, description="Second entity."),
+) -> GraphSharedResponse:
+    """
+    Return the list of document IDs that contain both `entity_a` and `entity_b`,
+    enabling cross-document relationship discovery between any pair of entities.
+    """
+    shared = _graph.find_shared_documents(entity_a, entity_b)
+    return GraphSharedResponse(entity_a=entity_a, entity_b=entity_b, shared_doc_ids=shared)
 
 
 @app.exception_handler(Exception)
