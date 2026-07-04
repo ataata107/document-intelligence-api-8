@@ -1,22 +1,24 @@
 # Document Intelligence API
 
-A production-grade, multi-agent pipeline that transforms unstructured documents into structured intelligence: extracted entities, risk flags, action items, and a validation report — all delivered through a single REST API call.
+A production-grade, multi-agent pipeline that transforms unstructured documents into structured intelligence: extracted entities, risk flags, action items, and a validation report — all delivered through a single REST API call. A built-in TF-IDF retrieval layer lets you build up a corpus of analyzed documents and search across them with natural-language queries.
 
 ## What it does
 
 ```
-Document text
-    │
-    ▼
-┌─────────────┐     ┌───────────────┐     ┌──────────────┐     ┌─────────────┐
-│   Planner   │────▶│   Extractor   │────▶│   Analyzer   │────▶│  Validator  │
-│             │     │               │     │              │     │             │
-│ Infers type │     │ Pulls entities│     │ Risk flags   │     │ Cross-checks│
-│ Builds plan │     │ clauses, meta │     │ Summaries    │     │ Consistency │
-└─────────────┘     └───────────────┘     └──────────────┘     └─────────────┘
-                                                                      │
-                                                                      ▼
-                                                             Structured JSON output
+                         ┌──── Analysis pipeline ────────────────────────────┐
+                         │                                                   │
+Document text            │  ┌──────────┐  ┌───────────┐  ┌────────┐  ┌─────┐│
+───────────────POST /analyze▶│ Planner  │─▶│ Extractor │─▶│Analyzer│─▶│Valid││
+                         │  └──────────┘  └───────────┘  └────────┘  └──┬──┘│
+                         └─────────────────────────────────────────────┘ │   │
+                                                                          │   │
+                Structured JSON ◀─────────────────────────────────────────┘   │
+                                                                              │
+                         ┌──── Retrieval layer ──────────────────────────────┐│
+                         │                                                   ││
+POST /index ─────────────▶   analysis result + text → TF-IDF index           ││
+GET  /search?q=... ──────▶   cosine similarity rank → top-K results           ││
+                         └───────────────────────────────────────────────────┘│
 ```
 
 Each agent in the pipeline is independent, stateless between runs, and receives only the shared `PipelineState` object — a design that makes individual agents easy to test, swap, or parallelise.
@@ -27,9 +29,10 @@ Each agent in the pipeline is independent, stateless between runs, and receives 
 |---|---|
 | Reliability | Exponential-backoff retry on LLM calls (configurable `MAX_RETRIES`) |
 | Performance | Content-hash TTL cache; identical requests served from memory |
+| Retrieval | TF-IDF + smoothed IDF cosine similarity; zero external vector-DB dependency |
 | Observability | Per-agent duration, success flag, and error list attached to every response |
 | Portability | `MOCK_LLM=true` runs the full pipeline without any API key |
-| Correctness | 15 automated tests covering pipeline logic, caching, and API contract |
+| Correctness | 32 automated tests covering pipeline logic, caching, store, and API contract |
 
 ## Quick start
 
@@ -44,13 +47,20 @@ cp .env.example .env
 # 3. Run in mock mode (no API key needed)
 MOCK_LLM=true python -m uvicorn src.api.main:app --reload
 
-# 4. Send a document
+# 4. Analyze a one-off document
 curl -s -X POST http://localhost:8000/analyze \
   -H "Content-Type: application/json" \
-  -d '{
-    "text": "This Service Agreement is between Acme Corp and Globex LLC dated Jan 15 2025. Payment of $5,000/month is due within 30 days of invoice. Either party may terminate with 60 days written notice.",
-    "document_type": "contract"
-  }' | python -m json.tool
+  -d '{"text": "Service Agreement between Acme Corp and Globex LLC. Payment $5,000/month within 30 days.", "document_type": "contract"}' \
+  | python -m json.tool
+
+# 5. Index documents for retrieval
+curl -s -X POST http://localhost:8000/index \
+  -H "Content-Type: application/json" \
+  -d '{"text": "Lease agreement covering monthly rent of $1,200.", "doc_id": "lease-001"}' \
+  | python -m json.tool
+
+# 6. Search across the corpus
+curl -s "http://localhost:8000/search?q=monthly+rent+payment&top_k=5" | python -m json.tool
 ```
 
 ## Run tests
@@ -62,6 +72,7 @@ MOCK_LLM=true python -m pytest tests/ -v
 ## API reference
 
 ### `POST /analyze`
+Run the full multi-agent pipeline and return a one-shot structured result (not persisted to the search index).
 
 **Request**
 ```json
@@ -112,8 +123,45 @@ MOCK_LLM=true python -m pytest tests/ -v
 }
 ```
 
+### `POST /index`
+Analyze a document and add it to the in-memory TF-IDF search index. Supply an optional `doc_id` for stable referencing; re-posting the same `doc_id` replaces the previous entry.
+
+**Request**
+```json
+{"text": "...", "document_type": "contract", "doc_id": "contract-42"}
+```
+
+**Response**
+```json
+{"doc_id": "contract-42", "indexed": true, "document_type": "contract", "summary": ["..."], "store_size": 7}
+```
+
+### `GET /search?q=<query>&top_k=<n>`
+Return the top-K most semantically similar indexed documents for a free-text query. Results are ranked by TF-IDF cosine similarity and include the full analysis snapshot.
+
+**Response**
+```json
+{
+  "query": "monthly rent payment",
+  "total": 2,
+  "results": [
+    {
+      "doc_id": "lease-001",
+      "score": 0.8712,
+      "document_type": "contract",
+      "preview": "Lease agreement covering monthly rent of $1,200...",
+      "summary": ["12-month residential lease.", "Rent due on the 1st."],
+      "risk_flags": [],
+      "entities": {"amounts": ["$1,200"], "parties": ["Tenant", "Landlord"]},
+      "complexity_score": 0.31,
+      "confidence": 0.89
+    }
+  ]
+}
+```
+
 ### `GET /health`
-Returns service status, cache size, and whether the pipeline is in live or mock LLM mode.
+Returns service status, cache size, indexed document count, and whether the pipeline is in live or mock LLM mode.
 
 ## Environment variables
 
@@ -139,14 +187,16 @@ src/
 │   ├── analyzer.py    # Risk flags, summary bullets, complexity scoring
 │   └── validator.py   # Consistency check, completeness scoring
 ├── api/
-│   ├── main.py        # FastAPI app, CORS, error handling
+│   ├── main.py        # FastAPI app: /analyze, /index, /search, /health
 │   └── models.py      # Pydantic request / response models
 └── core/
     ├── pipeline.py    # Orchestrates agents; manages cache
     ├── state.py       # PipelineState dataclass shared across agents
     ├── cache.py       # Thread-safe TTL cache
+    ├── store.py       # TF-IDF document store with cosine similarity search
     └── config.py      # Settings from environment variables
 tests/
 ├── test_pipeline.py   # Unit + integration tests for pipeline and cache
-└── test_api.py        # FastAPI endpoint contract tests
+├── test_api.py        # FastAPI endpoint contract tests
+└── test_search.py     # TF-IDF store unit tests + /index and /search API tests
 ```

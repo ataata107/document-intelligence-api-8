@@ -72,3 +72,43 @@ class HealthResponse(BaseModel):
     version: str
     cache_size: int
     llm_mode: str
+    indexed_documents: int
+
+
+class IndexRequest(BaseModel):
+    text: str = Field(..., min_length=10, description="Document text to analyze and index.")
+    document_type: DocumentType = Field(DocumentType.unknown, description="Optional type hint.")
+    doc_id: str | None = Field(None, description="Optional stable identifier; auto-generated if omitted.")
+
+    @field_validator("text")
+    @classmethod
+    def text_not_whitespace(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("text must not be blank")
+        return v
+
+
+class IndexResponse(BaseModel):
+    doc_id: str
+    indexed: bool
+    document_type: str
+    summary: list[str]
+    store_size: int
+
+
+class SearchResult(BaseModel):
+    doc_id: str
+    score: float
+    document_type: str
+    preview: str
+    summary: list[str]
+    risk_flags: list[dict[str, Any]]
+    entities: dict[str, list[str]]
+    complexity_score: float
+    confidence: float
+
+
+class SearchResponse(BaseModel):
+    query: str
+    total: int
+    results: list[SearchResult]
