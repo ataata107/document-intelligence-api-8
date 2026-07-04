@@ -151,3 +151,30 @@ class GraphStatsResponse(BaseModel):
     edge_count: int
     document_count: int
     top_entities: list[GraphEntitySummary]
+
+
+class AskRequest(BaseModel):
+    question: str = Field(..., min_length=3, description="Natural-language question to answer.")
+    top_k: int = Field(5, ge=1, le=20, description="Maximum source documents to retrieve.")
+
+    @field_validator("question")
+    @classmethod
+    def question_not_whitespace(cls, v: str) -> str:
+        if not v.strip():
+            raise ValueError("question must not be blank")
+        return v
+
+
+class AskSource(BaseModel):
+    doc_id: str
+    score: float
+    preview: str
+    via_graph: bool = False
+
+
+class AskResponse(BaseModel):
+    question: str
+    answer: str
+    sources: list[AskSource]
+    entity_context: list[str]
+    retrieval_strategy: str

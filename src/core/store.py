@@ -83,6 +83,10 @@ class TFIDFDocumentStore:
         with self._lock:
             return [dict(d) for d in self._docs.values()]
 
+    def get_doc(self, doc_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._docs[doc_id]) if doc_id in self._docs else None
+
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------

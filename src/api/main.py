@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import uuid
 
@@ -15,6 +16,9 @@ from fastapi.responses import JSONResponse
 from src.api.models import (
     AnalyzeRequest,
     AnalyzeResponse,
+    AskRequest,
+    AskResponse,
+    AskSource,
     GraphEntityResponse,
     GraphEntitySummary,
     GraphNeighbour,
@@ -31,6 +35,7 @@ from src.core.config import settings
 from src.core.graph import EntityKnowledgeGraph
 from src.core.pipeline import DocumentIntelligencePipeline, _cache
 from src.core.store import TFIDFDocumentStore
+from src.core.synthesizer import AnswerSynthesizer
 
 logging.basicConfig(level=getattr(logging, settings.log_level.upper(), logging.INFO))
 logger = logging.getLogger(__name__)
@@ -38,12 +43,12 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Document Intelligence API",
     description=(
-        "Multi-agent pipeline that extracts entities, surfaces risk flags, "
-        "and validates structured insights from unstructured documents. "
-        "Includes a TF-IDF semantic search layer and an entity knowledge graph "
-        "for hybrid retrieval-augmented querying across your indexed document corpus."
+        "Multi-agent pipeline for document intelligence: entity extraction, risk flagging, "
+        "and validation. Includes TF-IDF retrieval, an entity knowledge graph, and a hybrid "
+        "RAG synthesizer (POST /ask) that merges both retrieval modes and produces grounded, "
+        "cited answers to free-text questions."
     ),
-    version="3.0.0",
+    version="4.0.0",
 )
 
 app.add_middleware(
@@ -56,13 +61,14 @@ app.add_middleware(
 _pipeline = DocumentIntelligencePipeline()
 _store = TFIDFDocumentStore()
 _graph = EntityKnowledgeGraph()
+_synthesizer = AnswerSynthesizer()
 
 
 @app.get("/health", response_model=HealthResponse, tags=["ops"])
 async def health() -> HealthResponse:
     return HealthResponse(
         status="ok",
-        version="3.0.0",
+        version="4.0.0",
         cache_size=_cache.size(),
         llm_mode="mock" if (settings.mock_llm or not settings.has_api_key) else "live",
         indexed_documents=_store.count,
@@ -219,6 +225,84 @@ async def get_shared_documents(
     """
     shared = _graph.find_shared_documents(entity_a, entity_b)
     return GraphSharedResponse(entity_a=entity_a, entity_b=entity_b, shared_doc_ids=shared)
+
+
+@app.post("/ask", response_model=AskResponse, tags=["rag"])
+async def ask(request: AskRequest) -> AskResponse:
+    """
+    Answer a natural-language question over the indexed document corpus using
+    hybrid retrieval: TF-IDF cosine similarity search is combined with entity-graph
+    expansion (any entity name found in the query is looked up in the knowledge
+    graph, and the documents it appears in are added to the candidate set).
+
+    The merged candidate set is then passed to an answer synthesizer which
+    produces a grounded, cited answer referencing source document IDs.
+    """
+    q = request.question
+
+    if _store.count == 0:
+        return AskResponse(
+            question=q,
+            answer="The document index is empty. Index some documents via POST /index first.",
+            sources=[],
+            entity_context=[],
+            retrieval_strategy="empty_index",
+        )
+
+    # Step 1: TF-IDF retrieval
+    tfidf_hits = _store.search(q, top_k=request.top_k)
+    tfidf_ids = {r["doc_id"] for r in tfidf_hits}
+
+    # Step 2: graph expansion — any token in the question that maps to a known entity
+    tokens = re.findall(r"[a-z]{2,}", q.lower())
+    entity_context: list[str] = []
+    graph_doc_ids: set[str] = set()
+    for token in tokens:
+        node = _graph.get_entity(token)
+        if node:
+            entity_context.append(node["entity"])
+            graph_doc_ids.update(node["doc_ids"])
+
+    extra_ids = graph_doc_ids - tfidf_ids
+
+    # Step 3: merge retrieved records
+    context_docs: list[dict] = list(tfidf_hits)
+    for doc_id in extra_ids:
+        rec = _store.get_doc(doc_id)
+        if rec:
+            rec["score"] = 0.0
+            context_docs.append(rec)
+
+    retrieval_strategy = (
+        "graph_expanded" if extra_ids
+        else "tfidf_only" if context_docs
+        else "empty_index"
+    )
+
+    # Step 4: synthesize grounded answer
+    try:
+        answer = await _synthesizer.synthesize(q, context_docs)
+    except Exception as exc:
+        logger.exception("Synthesizer error")
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    sources = [
+        AskSource(
+            doc_id=r["doc_id"],
+            score=round(r.get("score", 0.0), 4),
+            preview=r.get("preview", "")[:200],
+            via_graph=r["doc_id"] in extra_ids,
+        )
+        for r in context_docs
+    ]
+
+    return AskResponse(
+        question=q,
+        answer=answer,
+        sources=sources,
+        entity_context=entity_context,
+        retrieval_strategy=retrieval_strategy,
+    )
 
 
 @app.exception_handler(Exception)

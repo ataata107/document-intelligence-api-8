@@ -2,7 +2,7 @@
 
 A production-grade, multi-agent pipeline that transforms unstructured documents into structured intelligence: extracted entities, risk flags, action items, and a validation report — all delivered through a single REST API call.
 
-Two retrieval layers sit behind the pipeline: a **TF-IDF vector search index** for semantic document retrieval and an **entity knowledge graph** for cross-document relationship discovery. Together they form a hybrid RAG architecture — query the corpus by natural language *or* traverse entity co-occurrence to surface non-obvious connections between documents.
+Two retrieval layers sit behind the pipeline: a **TF-IDF vector search index** for semantic document retrieval and an **entity knowledge graph** for cross-document relationship discovery. A third layer — the **hybrid RAG synthesizer** — closes the loop: it merges TF-IDF hits with graph-expanded candidate documents and synthesizes a grounded, cited natural-language answer to any free-text question.
 
 ## What it does
 
@@ -28,6 +28,12 @@ Document text            │  ┌──────────┐  ┌───
          │  GET  /graph/related        ──▶  highest-weight co-entities      │ │
          │  GET  /graph/shared         ──▶  docs containing two entities    │ │
          └──────────────────────────────────────────────────────────────────┘ │
+                                                                              │
+         ┌──── RAG answer synthesis ────────────────────────────────────────┐ │
+         │  POST /ask  ──▶  TF-IDF search                                   │ │
+         │               + graph expansion (entity tokens in query)         │ │
+         │               + AnswerSynthesizer → grounded cited answer        │ │
+         └──────────────────────────────────────────────────────────────────┘ │
 ```
 
 Each agent in the pipeline is independent, stateless between runs, and receives only the shared `PipelineState` object — a design that makes individual agents easy to test, swap, or parallelise.
@@ -41,9 +47,10 @@ Each agent in the pipeline is independent, stateless between runs, and receives 
 | Retrieval (vector) | TF-IDF + smoothed IDF cosine similarity; zero external vector-DB dependency |
 | Retrieval (graph) | Co-occurrence knowledge graph; cross-document entity relationship discovery |
 | Hybrid RAG | Both retrieval modes served by a single `/index` call |
+| Answer synthesis | `POST /ask` merges TF-IDF + graph-expanded docs, synthesizes grounded cited answer |
 | Observability | Per-agent duration, success flag, and error list attached to every response |
 | Portability | `MOCK_LLM=true` runs the full pipeline without any API key |
-| Correctness | 53 automated tests covering pipeline, cache, TF-IDF store, graph, and API contract |
+| Correctness | 66 automated tests covering pipeline, cache, TF-IDF store, graph, synthesizer, and API contract |
 
 ## Quick start
 
@@ -78,6 +85,12 @@ curl -s "http://localhost:8000/graph/stats" | python -m json.tool
 curl -s "http://localhost:8000/graph/entity/Acme%20Corp" | python -m json.tool
 curl -s "http://localhost:8000/graph/related?entity=Acme+Corp&top_k=5" | python -m json.tool
 curl -s "http://localhost:8000/graph/shared?entity_a=Acme+Corp&entity_b=Globex+LLC" | python -m json.tool
+
+# 8. Ask a free-text question — hybrid retrieval + grounded answer synthesis
+curl -s -X POST http://localhost:8000/ask \
+  -H "Content-Type: application/json" \
+  -d '{"question": "What are the payment terms and involved parties?", "top_k": 5}' \
+  | python -m json.tool
 ```
 
 ## Run tests
@@ -224,6 +237,34 @@ Return the list of document IDs that contain *both* `entity_a` and `entity_b` �
 }
 ```
 
+### `POST /ask`
+Answer a free-text question over the indexed corpus using **hybrid retrieval + answer synthesis**:
+
+1. **TF-IDF retrieval** — cosine similarity search returns the top-K most relevant documents.
+2. **Graph expansion** — any token in the question that matches a known entity is looked up in the knowledge graph; the documents it appears in are added to the candidate set (tagged `via_graph: true`).
+3. **Answer synthesis** — the merged candidate set is passed to `AnswerSynthesizer`, which assembles a context block and calls the LLM (or returns a deterministic mock) to produce a grounded, cited answer.
+
+**Request**
+```json
+{"question": "What are the payment terms and involved parties?", "top_k": 5}
+```
+
+**Response**
+```json
+{
+  "question": "What are the payment terms and involved parties?",
+  "answer": "Based on 2 retrieved source(s): [lease-001] Lease covering monthly rent of $1,200 due on the 1st. | [contract-42] Payment $5,000/month within 30 days.",
+  "sources": [
+    {"doc_id": "lease-001", "score": 0.8712, "preview": "Lease agreement between...", "via_graph": false},
+    {"doc_id": "contract-42", "score": 0.0, "preview": "Service Agreement between Acme...", "via_graph": true}
+  ],
+  "entity_context": ["Acme Corp"],
+  "retrieval_strategy": "graph_expanded"
+}
+```
+
+`retrieval_strategy` is one of `"tfidf_only"`, `"graph_expanded"`, or `"empty_index"`.
+
 ### `GET /health`
 Returns service status, cache size, indexed document count, and whether the pipeline is in live or mock LLM mode.
 
@@ -259,10 +300,12 @@ src/
     ├── cache.py       # Thread-safe TTL cache
     ├── store.py       # TF-IDF document store with cosine similarity search
     ├── graph.py       # Entity knowledge graph: co-occurrence nodes + weighted edges
+    ├── synthesizer.py # AnswerSynthesizer: context assembly + LLM/mock answer generation
     └── config.py      # Settings from environment variables
 tests/
 ├── test_pipeline.py   # Unit + integration tests for pipeline and cache
 ├── test_api.py        # FastAPI endpoint contract tests
 ├── test_search.py     # TF-IDF store unit tests + /index and /search API tests
-└── test_graph.py      # Entity graph unit tests + /graph/* API tests
+├── test_graph.py      # Entity graph unit tests + /graph/* API tests
+└── test_ask.py        # AnswerSynthesizer unit tests + POST /ask API tests
 ```
